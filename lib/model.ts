@@ -24,6 +24,18 @@
 // places to launch from, but it is capped so it can never dominate the value. No protocol name
 // is ever special-cased: the same function scores every row.
 
+// Reading guide for this file, top to bottom:
+//   1. The input shapes (SnapshotProtocol, Snapshot) mirror the sealed snapshot exactly;
+//      nothing is fetched, inferred from a name, or read from the clock at score time.
+//   2. MODEL holds every tunable constant in one place, so the dashboard, the sandbox
+//      and board.json all state the same numbers the scorer actually used.
+//   3. The output shapes (BoardRow, RadarRow, LiveRow, RadarData) separate the gate's
+//      full board from the compact dataset the static page renders.
+//   4. The scoring path is categoryMultiples -> multipleFor -> impliedValue ->
+//      buildBoard, with farmSteps attached per row and boardIssue as the last check.
+// Keeping the derivation in one pure module is what lets main.ts, the dashboard's
+// recomputation and the sandbox agree byte for byte on a row's implied value.
+
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
   slug: string;
@@ -47,6 +59,17 @@ export interface Snapshot {
   watchlist: string[];
 }
 
+// Field notes on the snapshot record: slug is the stable identity used for watchlist
+// coverage and for tie-breaking, while name is display text that only the product
+// filters inspect. category may be null, and a null category simply has no peer set
+// of its own, so multipleFor falls back to the global multiple for that row.
+// chains is a list of chain names; only its length feeds the value model, and its
+// first entry names where the farm plan starts. tvl_usd is the base the multiple
+// scales, change_7d is the seven-day percentage move, and mcap_usd, gecko_id and
+// symbol together decide whether a token already trades. listed_at anchors the age
+// calculation; when it is missing the model assumes unknown_age_days instead of
+// treating the protocol as brand new or infinitely old.
+
 /** The model's constants, as the dashboard states them and the sandbox may vary them. */
 export interface ModelConstants {
   growth_weight: number;
@@ -63,6 +86,14 @@ export interface ModelConstants {
   min_peers: number;
 }
 
+// Why these constants: growth_weight 0.5 means a clamped +120% week lifts value by
+// 60% and a clamped -60% week cuts it by 30%, strong but never decisive on its own.
+// The growth clamp itself stops one vertical week from pricing a protocol as if the
+// move were permanent. maturity runs from 0.6 at listing to 1.0 at three years
+// (1095 days), so age can discount a young protocol by up to 40% but never erase it.
+// chain_bonus adds 4% per extra chain up to a 20% ceiling, rewarding reach without
+// letting chain count outrank TVL. The multiple band 0.05-1.50 and min_peers 3 are
+// covered where categoryMultiples calibrates them below.
 export const MODEL: ModelConstants = {
   growth_weight: 0.5,
   growth_floor: -60,
@@ -83,6 +114,12 @@ export const MODEL_VERSION = 'radar-2';
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
+
+// MODEL_VERSION is a label, not a switch: the scorer never branches on it. It exists
+// so a reader of board.json or the dashboard can tell which derivation produced the
+// numbers, and so a future radar-3 cannot silently reuse radar-2 rows. LIVE_ROWS
+// caps the live-token view at the 24 largest by market cap; those rows are context
+// for the multiples, not contestants, so a longer list would only slow the page.
 
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
@@ -118,6 +155,14 @@ export interface BoardRow {
   };
   farm_steps: string[];
 }
+
+// BoardRow deliberately repeats the snapshot fields beside the scored fields. The
+// gate can then verify coverage, ordering and farm steps from board.json alone,
+// without reopening the sealed input. The nested model object records the exact
+// multiple, peer count and three multipliers behind implied_value_usd, which is
+// what makes a row auditable: tvl x multiple x growth x maturity x chains, rounded,
+// must reproduce the headline number. token_status is the literal 'pre-token'
+// because a live-token protocol can never enter this shape.
 
 /** The dashboard's compact view of one row, with farm plans generated in the page. */
 export interface RadarRow {
@@ -157,6 +202,14 @@ export interface Multiples {
   peers: Record<string, number>;
 }
 
+// RadarRow is BoardRow minus what the page can re-derive: farm steps are generated
+// in the browser from category, chains, TVL and age, and the peer count stays in
+// board.json. Flattening the multipliers onto the row keeps data.js small while
+// still letting the detail drawer show its working. LiveRow is narrower still:
+// a live protocol needs no age or implied value, only the market's own figures.
+// Multiples carries both the global fallback and the per-category table with peer
+// counts, so the dashboard can show how much evidence backs each multiple.
+
 /** Everything the dashboard needs: the board, the live set, the multiples and the model. */
 export interface RadarData {
   as_of: string;
@@ -181,6 +234,12 @@ export class SnapshotError extends Error {
   }
 }
 
+// RadarData is the whole page in one object: provenance (as_of, source, floor_usd),
+// the published constants, the calibrated multiples, the three sizes the lede
+// quotes (watchlist, board, early, live) and the two row sets. Because main.ts
+// writes it as data.js in one assignment, the dashboard needs no fetch, no parsing
+// of board.json and no network at all; opening the file is enough.
+
 const DAY_MS = 86_400_000;
 
 /** A finite number, else `fallback`. */
@@ -189,6 +248,12 @@ function finite(value: unknown, fallback: number): number {
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
+
+// Small numeric helpers. finite() is the model's guard against a missing or
+// malformed change_7d: anything that is not a finite number scores as the fallback
+// (zero growth) rather than poisoning the product with NaN. round4 keeps published
+// multipliers at four decimals so board.json, data.js and the page's recomputation
+// compare equal instead of differing in the fifteenth digit.
 
 /** The median of a sorted list of numbers. */
 function median(sorted: number[]): number {
@@ -207,6 +272,15 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
+// median() expects its input already sorted; both callers sort first. The median,
+// not the mean, is the point: one live peer trading at fifty times its TVL should
+// not drag a whole category's multiple with it. An even peer count averages the two
+// middle ratios, and an empty list yields NaN, which the clamp in
+// categoryMultiples then bounds rather than letting it reach a row.
+// ageDays parses both dates at UTC midnight so a timezone can never shift an age
+// by a day, floors to whole days, and clamps a future listing date at zero instead
+// of returning a negative age that would shrink the maturity multiplier.
+
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
@@ -218,6 +292,15 @@ const EXCHANGE_START = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemi
 
 /** Categories that are a wrapped, staked or bridged product by definition. */
 const PRODUCT_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
+
+// The three name filters below encode one idea: a wrapped, staked or bridged
+// product of a token that already trades is not a future launch, however large its
+// TVL. VERSIONED catches release-suffixed pools, WRAPPED_WORD catches the product
+// words anywhere in the name, and EXCHANGE_START catches an exchange's own staking
+// or earn product wearing the exchange's brand. PRODUCT_CATEGORIES covers the
+// categories that are products by definition, where the name may say nothing.
+// These are rules about kinds of protocol, never a list of favoured or banned
+// names, so a new protocol is judged by the same tests as every existing row.
 
 /** Whether a protocol records no token at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
@@ -244,6 +327,16 @@ export function isRankable(p: SnapshotProtocol): boolean {
  * the median market-cap-to-TVL ratio of its live peers (at least `min_peers` of them), clamped to
  * the model's band; a thin category falls back to the global median over all live protocols.
  */
+// Calibration details: a live peer must have a positive market cap and positive
+// TVL, because a zero or missing figure would produce a meaningless ratio, and CEX
+// rows are excluded because an exchange token's value says nothing about a DeFi
+// protocol's. Each category needs at least min_peers (3) live peers before its own
+// median is trusted; below that, one protocol's ratio would be an anecdote, so the
+// category is simply absent from by_category and multipleFor uses the global
+// median. Both medians are clamped to 0.05-1.50: the floor stops a category of
+// distressed tokens pricing a healthy protocol near zero, and the cap stops a
+// category trading above its TVL from inflating every pre-token peer past it.
+// Categories are visited in sorted order so the published table is deterministic.
 export function categoryMultiples(snapshot: Snapshot, model: ModelConstants = MODEL): Multiples {
   const live = snapshot.protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== 'CEX');
   const ratios = live.map((p) => p.mcap_usd! / p.tvl_usd).sort((a, b) => a - b);
@@ -272,6 +365,12 @@ export function multipleFor(p: SnapshotProtocol, multiples: Multiples): { multip
   return { multiple: multiples.global, peers: multiples.global_peers };
 }
 
+// multipleFor is where the fallback becomes visible in the output: peers reports
+// the category's live-peer count when a category multiple was used, and the global
+// peer count when it was not, so a reader can see whether a row was priced by its
+// own neighbourhood or by the whole market. A null category takes the global path
+// for the same reason a thin category does: no local evidence, no local price.
+
 /** The multipliers and the implied value one protocol gets under `model`. */
 export function impliedValue(
   protocol: SnapshotProtocol,
@@ -279,6 +378,15 @@ export function impliedValue(
   multiples: Multiples,
   model: ModelConstants,
 ): { implied: number; multiple: number; peers: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; age: number | null } {
+  // The three adjustments, in order. Growth: the seven-day move is clamped to
+  // -60..+120 percent, then halved by growth_weight, so momentum tilts the value
+  // between 0.70x and 1.60x. Maturity: age is capped at maturity_days (three
+  // years) before scaling, so a five-year-old protocol and a three-year-old one
+  // score alike, and an unknown age uses the one-year assumption rather than the
+  // floor. Chains: only chains beyond the first count, at most five of them, and
+  // the total bonus is capped again by chain_bonus_max, which is what the sandbox
+  // slider can move. The product is rounded to whole dollars with a $1 floor, so
+  // implied_value_usd is always a positive safe integer for the gate.
   const age = ageDays(asOf, protocol.listed_at);
   const { multiple, peers } = multipleFor(protocol, multiples);
   const rawGrowth = finite(protocol.change_7d, 0);
@@ -298,6 +406,11 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
+// bySlug indexes the snapshot once so watchlist coverage is a map lookup per slug
+// instead of a scan per slug; with hundreds of protocols either would run, but the
+// map also makes the coverage rule obvious: a watchlist slug resolves to exactly
+// the record the snapshot carries, or to nothing.
+
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
   const multiples = categoryMultiples(snapshot, model);
@@ -316,6 +429,13 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     if (!chosen.has(p.slug) && isRankable(p)) chosen.set(p.slug, p);
   }
 
+  // Selection is a union, deduplicated by slug in a Map: watchlist rows first
+  // (the floor, included even if a filter would have excluded them, because the
+  // watchlist is the house's own list), then every rankable pre-token protocol
+  // the snapshot carries. Scoring happens only after selection, so no protocol
+  // is priced and then dropped. The sort is implied value descending with slug
+  // ascending as the tie-break, which makes equal values order identically on
+  // every run and every machine; ranks are then simply positions 1..n.
   const scored = [...chosen.values()].map((p) => {
     const v = impliedValue(p, snapshot.as_of, multiples, model);
     return { p, ...v };
@@ -357,6 +477,11 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
+// stepText is the gate's length contract in one place: every farm step is a single
+// string of 20..600 characters carrying its action, cost and time. The truncation
+// keeps the cost and time visible by cutting the tail, and the padding branch
+// exists so a future shorter step template cannot slip under the minimum.
+
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
@@ -377,6 +502,13 @@ function holdDaysFor(age: number | null): number {
   if (age < 365) return 45;
   return 30;
 }
+
+// Farm-plan sizing: capitalFor scales the suggested position with the protocol's
+// own TVL (50 to 250 dollars), because a dust position in a giant protocol and a
+// large position in a small one are both the wrong signal. holdDaysFor asks
+// younger protocols for a longer hold (60 days under six months, 45 under a year,
+// 30 after), since a young protocol's snapshot window is still being established.
+// chainOf names the first listed chain so the plan starts somewhere concrete.
 
 /** The category's main action, in the words a farmer can follow. */
 function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
@@ -415,6 +547,15 @@ function secondActionFor(p: SnapshotProtocol, capital: number, chain: string): s
  * derived from the protocol's own record (category, chains, TVL, age), never from a hand-written
  * list of names.
  */
+// actionFor and secondActionFor branch on category substrings, checked in a fixed
+// order so a category mentioning two ideas gets the first matching action. The
+// second action is deliberately a different kind of activity (borrow against the
+// deposit, swap beside the liquidity, claim and restake) because two kinds of
+// on-chain history read as a user where one repeated deposit reads as a script.
+// Categories with no specific branch fall through to a plain USDC deposit and a
+// generic second action, so every ranked row still gets a complete plan.
+// The seven steps then run wallet hygiene, main action, second action, weekly
+// cadence, hold, safe claiming and logging, with gas estimates tied to capital.
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
@@ -475,6 +616,11 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
+// liveRows is the mirror image of the board: protocols that already trade, CEX
+// excluded, ordered by market cap with TVL as the tie-break, capped at LIVE_ROWS.
+// They are shown with the market's own values precisely because no model is
+// needed, and they double as the peer set the multiples were calibrated from.
+
 /** A board row's compact form for data.js, with the farm plan generated in the page. */
 export function radarRow(row: BoardRow): RadarRow {
   return {
@@ -519,6 +665,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
   return { board, radar };
 }
 
+// buildRadar assembles both outputs from one pass so they cannot disagree: the
+// board the gate checks and the radar dataset the page renders come from the same
+// scored rows. early_size counts board rows outside the watchlist, which is the
+// number the lede quotes as the early radar's contribution beyond the floor.
+
 /** The snapshot out of a file's text, refused unless it is the shape the model scores. */
 export function parseSnapshot(text: string): Snapshot {
   let raw: unknown;
@@ -562,6 +713,13 @@ export function parseSnapshot(text: string): Snapshot {
   };
 }
 
+// parseSnapshot is strict about identity and lenient about decoration: slug, name
+// and a finite TVL are required, while category, chains and the token fields are
+// coerced to null or empty when absent or mistyped. That split matches how the
+// model uses them: a missing category only loses a local multiple, but a missing
+// slug would break coverage and tie-breaking. Every refusal names the field, so
+// a bad sealed input fails loudly in main.ts instead of scoring a partial board.
+
 /** Why a board is not one the gate will take, or null: coverage, ranks, order, one shared implied value, and farm steps. */
 export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null {
   const slugs = new Set(board.map((r) => r.slug));
@@ -582,6 +740,16 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
   }
   return null;
 }
+
+// boardIssue re-checks, from the finished board alone, the properties the gate
+// will check: every watchlist slug present, at least 100 rows, ranks exactly
+// 1..n, implied values non-increasing, not all rows sharing one value, farm steps
+// within 3..12 per row and 20..600 characters each, and positive safe-integer
+// implied values. Returning the first problem as a sentence lets main.ts refuse
+// before writing anything, so a bad board never leaves half an output behind.
+// dataScript then serialises the radar dataset as a single window.RADAR
+// assignment; JSON.stringify's key order follows the object construction above,
+// which is fixed, so identical snapshots produce identical data.js bytes.
 
 /** A compact data.js: the dashboard's whole dataset as one script, no fetch and no network. */
 export function dataScript(radar: RadarData): string {

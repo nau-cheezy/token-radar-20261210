@@ -26,6 +26,12 @@ import { fileURLToPath } from 'node:url';
 import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 
+// Data flow, end to end: snapshot.json -> parseSnapshot -> buildRadar (board plus
+// dashboard dataset) -> boardIssue gate -> board.json and data.js -> dashboard/ and
+// screenshots/ copied verbatim -> dossier.json built from the finished output.
+// The only inputs are the snapshot bytes and this repository's own files; the only
+// outputs land in the output directory, which is why two runs can be compared by
+// hash and why the sandbox in the page can never alter a published number.
 const here = fileURLToPath(new URL('.', import.meta.url));
 
 /** The gate's own caps: the text cap shapes the dossier's bytes, the rest refuse. */

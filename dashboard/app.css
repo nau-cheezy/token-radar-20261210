@@ -1,6 +1,12 @@
 /* Token Radar's dark theme. One palette, two radii, two families; everything else is spacing,
    a hairline and a type step. Amber is the signal: the implied value, the selected row, the
    sandbox when it moves the board. */
+/* Layout notes: the shell caps at 1320px so the table stays readable on wide
+   screens; the lede splits explanation and facts into two columns and stacks
+   them under 900px; tables scroll horizontally inside their panel rather than
+   squeezing numeric columns; the detail drawer is a fixed right-hand sheet.
+   Numbers use the monospace family with tabular figures so columns of TVL and
+   implied values align digit for digit while sorting. */
 :root {
   --bg: #0d1219;
   --surface: #151d29;

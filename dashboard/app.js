@@ -10,6 +10,12 @@
 (function () {
   'use strict';
 
+  // Page architecture: one IIFE, no framework, no fetch. window.RADAR (data.js,
+  // written by main.ts beside this dashboard) is the only input; state holds the
+  // reader's filters, tab, sort and selection; render() rebuilds the shell from
+  // state on every change, so the DOM is always a pure function of DATA + state.
+  // The hash mirrors the shareable part of state, which makes a filtered view or
+  // an open protocol linkable without any server routing.
   var DATA = window.RADAR;
   if (!DATA) return;
   var app = document.getElementById('board');
@@ -17,6 +23,11 @@
   var liveModel = { growth_weight: DATA.model.growth_weight, chain_bonus: DATA.model.chain_bonus };
   var sandboxOn = false;
 
+  // liveModel starts as a copy of the two published constants the sandbox may
+  // move (growth weight, chain bonus); sandboxOn flips only when a slider leaves
+  // its published value, so merely opening the panel never re-prices the board.
+  // state.dir is -1 for descending, the natural order for implied value, TVL and
+  // growth; clicking the active sort header flips it in sortHeader below.
   var usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
   function fmtUsd(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
@@ -34,6 +45,12 @@
     if (days >= 365) return (days / 365).toFixed(1) + 'y';
     return Math.max(0, Math.round(days)) + 'd';
   }
+  // Formatters: fmtUsd abbreviates billions, millions and thousands so table
+  // columns stay narrow, and falls back to a whole-dollar Intl format below $1K;
+  // null or non-finite values render as n/a instead of NaN. fmtPct always signs
+  // a positive move, fmtAge shows years past 365 days and days below it, and
+  // fmtMult states a category multiple as, for example, 0.42x. None of them
+  // round the underlying data; rounding is display-only.
   function fmtMult(n) { return n.toFixed(2) + 'x'; }
 
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
@@ -50,6 +67,13 @@
     chainMult = Math.min(chainMult, 1 + m.chain_bonus_max);
     return Math.max(1, Math.round(row.tvl_usd * row.category_multiple * growthMult * maturity * chainMult));
   }
+  // impliedOf mirrors lib/model.ts exactly: seven-day growth clamped to the
+  // published floor and cap, maturity from age with the unknown-age assumption,
+  // chain bonus per extra chain capped by chain_bonus_max, and the row's own
+  // category_multiple (already clamped to 0.05-1.50 when calibrated). Keeping a
+  // second implementation in the page is deliberate: the detail drawer can prove
+  // board.json and the dashboard run the same arithmetic, and the sandbox can
+  // re-price without touching the published data.
   function sandboxModel() {
     if (!sandboxOn) return null;
     return {
@@ -64,6 +88,12 @@
     var m = sandboxModel();
     return m ? impliedOf(row, m) : row.implied_value_usd;
   }
+
+  // sandboxModel returns null when the sandbox is off, and shownImplied is the
+  // single place that decides which value a row displays: the published
+  // implied_value_usd normally, the live recomputation while a slider is moved.
+  // Sorting, bars and the rank column all read shownImplied, so a sandbox move
+  // re-orders the whole table consistently instead of only relabelling it.
 
   function el(tag, attrs) {
     var node = document.createElement(tag);
@@ -88,6 +118,12 @@
 
   // The farm plan is the same derivation main.ts writes to board.json: category, chains, TVL and
   // age decide the action, the capital, the hold and every cost and time. No name is special-cased.
+  // el() is the only DOM builder: class, text and html are special keys, on*
+  // keys become event listeners, everything else becomes an attribute, and
+  // children may be nodes, strings, arrays or nulls (nulls are skipped, which is
+  // how conditional pieces like the sort arrow are expressed). Text goes through
+  // textContent, so protocol names from the snapshot can never inject markup;
+  // the few html uses are fixed strings built from numbers in this file.
   function chainOf(p) { return p.chains && p.chains.length > 0 ? p.chains[0] : 'its main chain'; }
   function capitalFor(p) {
     if (p.tvl_usd >= 5e9) return 250;
@@ -101,6 +137,11 @@
     if (age < 365) return 45;
     return 30;
   }
+  // Farm-plan sizing matches the model module: capital scales with TVL in four
+  // bands ($50 under $100M up to $250 at $5B and beyond), and the hold lengthens
+  // for younger protocols (60 days under six months, 45 under a year, else 30),
+  // with 30 days when the listing age is unknown. chainOf names the first chain
+  // so the plan starts somewhere concrete instead of saying "some chain".
   function actionFor(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
     var name = p.name;
@@ -118,6 +159,12 @@
     if (c.indexOf('launchpad') >= 0) return 'Join a $' + capital + ' sale or stake on ' + name + ' and hold the allocation.';
     return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
   }
+  // actionFor picks the main qualifying action by category substring, in a fixed
+  // order: lending supplies, a DEX provides liquidity, yield deposits into a
+  // vault, perpetuals post margin, and so on, with a plain USDC deposit as the
+  // fallback for categories with no specific branch. The protocol's own name and
+  // first chain are interpolated, so the step reads as an instruction for that
+  // protocol while the rule behind it stays category-wide, never name-based.
   function secondActionFor(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
     var name = p.name;
@@ -130,12 +177,22 @@
     if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0 || c.indexOf('options') >= 0) return 'Close the hedge and open a second small one in the opposite direction on ' + name + '.';
     return 'Do one more different action on ' + name + ' the same week, such as a swap, a vote or a claim.';
   }
+  // secondActionFor adds a different kind of activity at a fifth of the capital
+  // (at least $10): borrow beside a deposit, swap beside liquidity, claim and
+  // restake beside a vault. Two kinds of history are the point; repeating the
+  // first action would not show the same breadth of use.
   function stepText(step) {
     var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
     if (s.length > 600) s = s.slice(0, 596) + '...';
     if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
     return s;
   }
+  // stepText renders one step as action plus cost and time in a single string,
+  // bounded to the same 20..600 characters board.json carries; farmSteps then
+  // assembles the seven steps (fresh wallet, main action, second action, weekly
+  // cadence, hold, safe claiming, logging) with gas estimates that step up when
+  // the suggested capital reaches $150. Generating the plan in the page keeps
+  // data.js compact: the derivation travels, the repeated text does not.
   function farmSteps(p) {
     var chain = chainOf(p);
     var capital = capitalFor(p);
@@ -151,6 +208,11 @@
     ].map(stepText);
   }
 
+  // Hash state: q, category, chain, minTvl, tab and p (the open protocol) are
+  // the shareable state. readHash runs once before the first render; writeHash
+  // uses replaceState so filtering does not flood the browser history, and it
+  // omits every default value so the plain board keeps a clean URL. Sort order
+  // is deliberately not in the hash: it is a viewing preference, not a view.
   function readHash() {
     var hash = window.location.hash.replace(/^#/, '');
     if (!hash) return;
@@ -175,6 +237,13 @@
     else window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }
 
+  // Filtering and sorting are separate passes: rows() applies category, chain,
+  // minimum TVL and the search text (matched against name, slug, category and
+  // chain names, case-insensitively), and sortedRows() orders the survivors.
+  // Missing growth sorts as -Infinity and missing age as +Infinity, so an
+  // unknown never masquerades as a strong value; slug breaks every tie, which
+  // keeps the order stable between renders. The implied sort reads
+  // shownImplied, so the sandbox re-ranks as its sliders move.
   function rows() {
     var q = state.q.trim().toLowerCase();
     return DATA.rows.filter(function (r) {
@@ -202,6 +271,11 @@
     });
   }
 
+  // The view builders below each return one element tree and read only DATA and
+  // state: header (provenance), lede (the floor-plus-early-radar explanation and
+  // the four counts), controls (search, category, chain, TVL, token-status tabs),
+  // boardTable and liveTable, modelPanel (formula, multiples, sandbox), and the
+  // detail dialog. render() composes them in that order on every state change.
   function header() {
     return el('header', { class: 'top' },
       el('div', { class: 'brand' }, el('span', { class: 'mark' }), el('span', { class: 'brand-name', text: 'Token Radar' })),
@@ -228,6 +302,11 @@
     );
   }
 
+  // The lede states the coverage contract up front: the watchlist is the floor
+  // (every protocol at or above the TVL floor with no token on record), the early
+  // radar adds the rankable pre-token protocols beyond it, and implied value is
+  // labelled a model, not a promise. The four facts repeat the sizes from
+  // data.js so the reader can check the table against the claim.
   function controls() {
     var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
     var chains = Array.from(new Set(DATA.rows.reduce(function (acc, r) { return acc.concat(r.chains || []); }, []))).sort();
@@ -261,6 +340,12 @@
     );
   }
 
+  // Controls derive their options from the data itself: the category and chain
+  // lists are the distinct values present in the rows, sorted, so a filter can
+  // never offer a value that matches nothing. Every control writes the hash and
+  // re-renders on change; the search box does so per keystroke, which is cheap
+  // at this board size. The count line reports rows shown, or the live count on
+  // the live tab, so filtering always gives immediate feedback.
   function sortHeader(key, label) {
     return el('th', { scope: 'col' },
       el('button', { type: 'button', onclick: function () { if (state.sort === key) state.dir = -state.dir; else { state.sort = key; state.dir = -1; } render(); } },
@@ -270,6 +355,10 @@
     );
   }
 
+  // sortHeader makes each column a button: clicking the active column flips the
+  // direction, clicking another switches to it descending, and the arrow marks
+  // the active column and its direction. Rank and Implied value share the
+  // implied key because rank is defined by that order in the published board.
   function boardTable() {
     var list = sortedRows(rows());
     if (list.length === 0) {
@@ -329,6 +418,13 @@
     );
   }
 
+  // boardTable renders the filtered, sorted rows. An empty result gets an
+  // explicit empty state with a clear-filters button instead of a blank panel.
+  // The implied bar is scaled to the strongest row currently shown (with a 3%
+  // minimum so small values stay visible), the rank column shows the published
+  // rank normally and the live position while the sandbox is on, and rows are
+  // focusable and open the detail dialog on click, Enter or Space. Growth is
+  // coloured by sign, with n/a left uncoloured when the snapshot has no figure.
   function liveTable() {
     var tbody = el('tbody');
     DATA.live.forEach(function (r) {
@@ -352,6 +448,10 @@
     );
   }
 
+  // liveTable is the set-aside set: protocols that already trade, shown with
+  // their real market cap and no implied value, because pricing them would be
+  // modelling a fact. Its caption says so, and the rows are not selectable,
+  // since there is no farm plan or model breakdown to open for them.
   function modelPanel() {
     var m = DATA.model;
     var mult = DATA.multiples;
@@ -415,9 +515,19 @@
     );
   }
 
+  // modelPanel publishes the derivation beside the board: the formula with the
+  // actual constants substituted, the category multiples table ordered strongest
+  // first with peer counts and the global fallback row last, and the sandbox.
+  // The two sliders (growth weight 0-1, chain bonus 0-0.10) are the constants a
+  // reader is most likely to dispute; moving either re-prices and re-ranks the
+  // board live, the banner in render() announces the what-if state, and Reset
+  // restores the published constants. Nothing here writes back to board.json.
   var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
   dialog.addEventListener('close', function () { state.selected = null; writeHash(); });
 
+  // The detail dialog is created once and refilled per protocol. Closing it
+  // clears the selection and the hash, so a copied link after closing points at
+  // the board rather than reopening a protocol the reader has dismissed.
   function openDetail(slug) {
     var row = DATA.rows.filter(function (r) { return r.slug === slug; })[0];
     if (!row) return;
@@ -465,6 +575,15 @@
     }
   }
 
+  // openDetail shows one row's full working: rank, category and every chain,
+  // then the equation (TVL, category multiple, seven-day growth, age, and the
+  // growth, maturity and chain multipliers) ending in the implied value. The
+  // match line recomputes the row with impliedOf under the published constants
+  // and states whether it equals the board's number, which is the page's proof
+  // that its arithmetic and board.json agree. Below that, the seven farm steps
+  // are split at " Cost: " so the action reads bold and the cost and time sit
+  // as a quieter tail. showModal is used when available, with an open attribute
+  // fallback for older engines.
   function render() {
     app.textContent = '';
     var shell = el('div', { class: 'shell' });
@@ -485,6 +604,15 @@
     if (state.selected) openDetail(state.selected);
   }
 
+  // render() rebuilds the whole shell from state: header, lede, controls, the
+  // sandbox banner when a slider has moved, then the pre-token board with the
+  // model panel or the live table, depending on the tab. Rebuilding wholesale
+  // keeps every count, arrow and bar consistent with the latest filter, sort or
+  // sandbox position without tracking which pieces changed. The dialog element
+  // is re-attached after the rebuild, and a selected protocol reopens so a
+  // re-render (for example from a sandbox slider) never loses the reader's row.
+  // Startup is readHash then render, plus an Escape handler that closes the
+  // dialog; a hash naming a protocol therefore opens straight into its detail.
   readHash();
   render();
   window.addEventListener('keydown', function (e) {
