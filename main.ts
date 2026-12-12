@@ -12,6 +12,13 @@
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
+//
+// The order of the writes below is part of that determinism. The board is validated before
+// anything is written, so a refused board never leaves a half-written output behind; the
+// dashboard and the screenshots are copied next, and the dossier is built last, from the
+// finished output directory, because the scorer rebuilds it from those exact bytes and
+// compares. Nothing here reads the clock, the network or a random source: every output byte
+// is a function of the snapshot alone, which is what makes two runs byte-identical.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
